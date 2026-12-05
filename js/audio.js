@@ -5,6 +5,8 @@ import { SAMPLE_RATE } from "./scoring.js";
 const RESUME_TIMEOUT_MS = 2000;
 const FETCH_TIMEOUT_MS = 8000;
 const STALL_CHECK_MS = 600;
+// 連續幾次檢查時間都沒前進才算播不出來：藍牙耳機等輸出裝置啟動較慢，第一次檢查時可能還沒開始走
+const STALL_CHECKS = 2;
 
 let ctx = null;
 let current = null;
@@ -63,8 +65,10 @@ export function audioDebugInfo() {
 }
 
 function decode(arrayBuffer) {
-  // Safari 舊版只支援 callback 形式
-  return new Promise((resolve, reject) => audioContext().decodeAudioData(arrayBuffer, resolve, reject));
+  // Safari 舊版只支援 callback 形式，失敗時傳進來的可能是 null，一律換成有訊息的 Error
+  return new Promise((resolve, reject) =>
+    audioContext().decodeAudioData(arrayBuffer, resolve, (e) => reject(e instanceof Error ? e : new Error("音檔無法解碼"))),
+  );
 }
 
 /** AudioBuffer -> 16 kHz 單聲道 Float32Array */
@@ -126,15 +130,21 @@ export function play(buffer) {
   src.connect(c.destination);
   return new Promise((resolve, reject) => {
     const startedAt = c.currentTime;
-    const watchdog = setTimeout(() => {
+    let checks = 0;
+    const check = () => {
       if (current !== src) return resolve(); // 已被停止或換成別的聲音
       if (c.currentTime > startedAt) return;
-      // 時間沒有前進：音訊其實沒在跑。狀態若還顯示 running（iOS 從背景回來偶爾如此），
+      if (++checks < STALL_CHECKS) {
+        watchdog = setTimeout(check, STALL_CHECK_MS);
+        return;
+      }
+      // 時間一直沒有前進：音訊其實沒在跑。狀態若還顯示 running（iOS 從背景回來偶爾如此），
       // 先停掉，下次點擊才會真的重新喚醒。
       stop();
       if (c.state === "running") c.suspend().catch(() => {});
       reject(new Error("聲音沒有播出來，請再按一次"));
-    }, STALL_CHECK_MS);
+    };
+    let watchdog = setTimeout(check, STALL_CHECK_MS);
     src.onended = () => {
       clearTimeout(watchdog);
       if (current === src) current = null;

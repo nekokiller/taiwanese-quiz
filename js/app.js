@@ -283,7 +283,7 @@ function setStatus(text) {
 }
 
 function renderQuestion() {
-  stop();
+  cancelPlayback(); // 上一題或結果頁還在準備的聲音，不要在這題播出來
   const q = current();
   const n = state.list.length;
   $("progress").textContent = `第 ${state.index + 1} / ${n} 題`;
@@ -345,7 +345,7 @@ function beginRecording() {
     enableMic(); // 在使用者按下時重新要求權限
     return;
   }
-  stop();
+  cancelPlayback(); // 還在準備的聲音也取消，免得錄音時才播出來被錄進去
   state.holding = true;
   recorder.start();
   $("record").classList.add("active");
@@ -449,10 +449,18 @@ function revealWithoutScore() {
 /** 畫面下方的短暫提示；練習、測驗、清單頁都看得到。 */
 function toast(message) {
   const t = $("toast");
-  t.textContent = message;
-  t.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 4000);
+  // 元素一直留在版面上、只換文字，螢幕報讀器才會唸出來
+  t.textContent = message;
+  t.classList.add("show");
+  toast.timer = setTimeout(hideToast, 4000);
+}
+
+function hideToast() {
+  clearTimeout(toast.timer);
+  const t = $("toast");
+  t.classList.remove("show");
+  t.textContent = "";
 }
 
 /** 標示哪個播放按鈕正在準備聲音（同時只會有一個）。 */
@@ -477,7 +485,7 @@ async function playBuffer(getBuffer, button) {
   const token = ++state.playToken;
   $("record").disabled = true;
   setLoading(button);
-  $("toast").hidden = true;
+  hideToast();
   try {
     const [buffer] = await Promise.all([getBuffer(), unlocked]);
     if (token !== state.playToken) return; // 已經換題或按了別的聲音
@@ -497,12 +505,12 @@ const playClip = (file, button) => playBuffer(() => loadAudio(audioUrl(file)), b
 
 function goTo(index) {
   if (state.busy || state.holding) return;
-  cancelPlayback();
+  if (index < 0) return;
   if (index >= state.list.length) {
     if (!practicing()) showResults();
     return;
   }
-  if (index < 0) return;
+  // 確定要換題才停掉聲音（renderQuestion 會取消播放）；練習到頭尾再按方向鍵不打斷
   state.index = index;
   renderQuestion();
 }
