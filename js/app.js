@@ -3,7 +3,7 @@
 // 複習本：練習或測驗看答案後按 ☆ 收進題目，設定時可以只出複習本的題目。
 
 import { analyze, compare } from "./scoring.js";
-import { audioContext, loadAudio, play, stop, toAnalysisRate } from "./audio.js";
+import { audioContext, audioDebugInfo, loadAudio, play, setPlaybackOnly, stop, toAnalysisRate, unlockAudio } from "./audio.js";
 import { MicError, Recorder } from "./recorder.js";
 import { addToReview, clearReview, inReview, pruneReview, reviewSize, setInReview } from "./review.js";
 
@@ -27,6 +27,7 @@ const state = {
   enablingMic: false,
   lastRecording: null,
   playToken: 0,
+  loadingButton: null,
   confirmClear: false,
 };
 
@@ -91,7 +92,7 @@ function wordCell(q) {
 function playButton(q) {
   const b = el("button", { type: "button", className: "secondary", textContent: "🔊", ariaLabel: "播放標準音" });
   b.disabled = !q.reference;
-  b.addEventListener("click", () => playClip(q.reference));
+  b.addEventListener("click", () => playClip(q.reference, b));
   return b;
 }
 
@@ -235,12 +236,14 @@ async function onStart(e) {
 }
 
 async function tryInitMic() {
+  setPlaybackOnly(false); // 錄音時由系統決定音訊模式
   try {
     await recorder.init();
     state.micError = null;
   } catch (err) {
     state.micError = err instanceof MicError ? err.message : `無法開啟麥克風：${err.message}`;
   }
+  setPlaybackOnly(!recorder.ready);
   return recorder.ready;
 }
 
@@ -407,7 +410,7 @@ function showAnswer(q) {
       // 用半形括號縮短按鈕，窄螢幕才排得下；同題有多段且沒有文白標示時加編號
       const label = `單字${clip.register ? `(${clip.register})` : clips.length > 1 ? i + 1 : ""}`;
       const b = el("button", { type: "button", className: "secondary", textContent: `🔊 ${label}` });
-      b.addEventListener("click", () => playClip(clip.file));
+      b.addEventListener("click", () => playClip(clip.file, b));
       $("char-buttons").append(b);
     }
   }
@@ -443,26 +446,58 @@ function revealWithoutScore() {
   showAnswer(current());
 }
 
-async function playBuffer(getBuffer) {
+/** 畫面下方的短暫提示；練習、測驗、清單頁都看得到。 */
+function toast(message) {
+  const t = $("toast");
+  t.textContent = message;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), 4000);
+}
+
+/** 標示哪個播放按鈕正在準備聲音（同時只會有一個）。 */
+function setLoading(button) {
+  state.loadingButton?.classList.remove("loading");
+  state.loadingButton = button ?? null;
+  button?.classList.add("loading");
+}
+
+/** 停掉正在播放或準備中的聲音；之後才準備好的聲音也不會再播出來。 */
+function cancelPlayback() {
+  stop();
+  state.playToken++;
+  setLoading(null);
+  $("record").disabled = false;
+}
+
+async function playBuffer(getBuffer, button) {
   if (state.holding) return;
+  const unlocked = unlockAudio(); // 一定要在點擊當下、任何 await 之前
+  unlocked.catch(() => {}); // 下面的 Promise.all 會處理失敗
   const token = ++state.playToken;
   $("record").disabled = true;
+  setLoading(button);
+  $("toast").hidden = true;
   try {
-    await play(await getBuffer());
+    const [buffer] = await Promise.all([getBuffer(), unlocked]);
+    if (token !== state.playToken) return; // 已經換題或按了別的聲音
+    setLoading(null);
+    await play(buffer);
   } catch (err) {
-    setStatus(`無法播放：${err.message}`);
+    if (token === state.playToken) toast(`無法播放：${err.message}`);
   } finally {
-    if (token === state.playToken) $("record").disabled = false;
+    if (token === state.playToken) {
+      setLoading(null);
+      $("record").disabled = false;
+    }
   }
 }
 
-const playClip = (file) => playBuffer(() => loadAudio(audioUrl(file)));
+const playClip = (file, button) => playBuffer(() => loadAudio(audioUrl(file)), button);
 
 function goTo(index) {
   if (state.busy || state.holding) return;
-  stop();
-  state.playToken++;
-  $("record").disabled = false;
+  cancelPlayback();
   if (index >= state.list.length) {
     if (!practicing()) showResults();
     return;
@@ -479,8 +514,7 @@ function quit() {
 }
 
 function backToSetup() {
-  stop();
-  state.playToken++;
+  cancelPlayback();
   updateAvailable();
   show("setup");
 }
@@ -494,9 +528,7 @@ function toggleAnswer() {
 // ---------- 結果 ----------
 
 function showResults() {
-  stop();
-  state.playToken++;
-  $("record").disabled = false;
+  cancelPlayback();
   const scored = state.results.filter((r) => r.score !== null);
   const avg = scored.length ? Math.round(scored.reduce((s, r) => s + r.score, 0) / scored.length) : null;
   $("avg").textContent = avg ?? "—";
@@ -627,8 +659,11 @@ function bindEvents() {
     endRecording();
   });
 
-  $("play-ref").addEventListener("click", () => playClip(current().reference));
-  $("play-mine").addEventListener("click", () => state.lastRecording && playBuffer(async () => state.lastRecording));
+  $("play-ref").addEventListener("click", () => playClip(current().reference, $("play-ref")));
+  $("play-mine").addEventListener(
+    "click",
+    () => state.lastRecording && playBuffer(async () => state.lastRecording, $("play-mine")),
+  );
   $("show-answer").addEventListener("click", revealWithoutScore);
   $("next").addEventListener("click", () => goTo(state.index + 1));
   $("prev").addEventListener("click", () => goTo(state.index - 1));
@@ -659,6 +694,11 @@ async function main() {
     return;
   }
   pruneReview(new Set(bank.questions.map((q) => q.id)));
+  setPlaybackOnly(true); // 還沒用麥克風：聲音不受 iPad／iPhone 靜音模式影響
+  if (DEBUG) {
+    const badge = document.body.appendChild(el("div", { className: "debug-badge" }));
+    setInterval(() => (badge.textContent = audioDebugInfo()), 500);
+  }
   bindEvents();
   updateAvailable();
   show("setup");
